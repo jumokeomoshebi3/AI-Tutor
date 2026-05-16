@@ -1,7 +1,7 @@
 import streamlit as st
 import ollama
 import time 
-from src.tutor_core import (
+from tutor import (
     TutorSession, detect_mode, build_system_prompt,
     estimate_tokens, TutoringMode
 )

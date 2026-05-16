@@ -2,7 +2,7 @@ import os
 import sys 
 import argparse
 import ollama
-from src.tutor import TutorSession, detect_mode, estimate_tokens, build_system_prompt, TutoringMode 
+from tutor import TutorSession, detect_mode, estimate_tokens, build_system_prompt, TutoringMode 
 
 Model = "llama3.2"
 Max_tokens = 1024
