@@ -175,7 +175,7 @@ class TutorSession:
         return self._history[-cutoff:]
     
     @property 
-    def turn_count(sefl) -> int:
+    def turn_count(self) -> int:
         return self._turn_count
     def clear(self) -> None:
         self._history.clear()
