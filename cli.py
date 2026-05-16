@@ -1,10 +1,10 @@
 import os 
 import sys 
 import argparse
-import anthropic 
-from src.tutor import TutorSession, detect_mode, build_system_prompt, TutoringMode 
+import ollama
+from src.tutor import TutorSession, detect_mode, estimate_tokens, build_system_prompt, TutoringMode 
 
-Model = "claude-sonnet-4-20250514"
+Model = "llama3.2"
 Max_tokens = 1024
 
 BANNER = """
@@ -29,6 +29,28 @@ Available commands:
 
 Tip: Paste multi-line code by ending your input with a blank line.
 """
+def check_ollama() -> bool:
+    try:
+        ollama.list()
+        return True
+    except Exception:
+        return False
+
+
+def list_models() -> list[str]:
+    try:
+        result = ollama.list()
+        models = result.get("models", []) if isinstance(result, dict) \
+                 else getattr(result, "models", [])
+        names = []
+        for m in models:
+            name = m.get("name", "") if isinstance(m, dict) else getattr(m, "name", "")
+            if name:
+                names.append(name)
+        return names
+    except Exception:
+        return []
+    
 
 def get_multiline_input(prompt: str = "You: ") -> str:
     print(prompt, ends="", flush=True)
@@ -47,94 +69,152 @@ def get_multiline_input(prompt: str = "You: ") -> str:
         return "\n".join(lines)
     return first
 
-def chat(api_key: str, default_mode: str = "auto") -> None:
-    os.environ["ANTHROPIC_API_KEY"]= api_key
-    client = anthropic.Anthropic()
+def chat(model: str, default_mode: str = "auto") -> None:
+    # Check Ollama is running
+    if not check_ollama():
+        print("❌ Ollama is not running.")
+        print("   1. Download it at: https://ollama.com")
+        print("   2. Install and open Ollama")
+        print(f"   3. Run: ollama pull {model}")
+        sys.exit(1)
+
     session = TutorSession()
     current_mode = default_mode
+    current_model = model
 
     print(BANNER)
-    print(f"Mode: {current_mode} | Model: {Model}")
-    print("-" * 52)
+    print(f"Model: {current_model}  |  Mode: {current_mode}")
+    print(f"Cost:  $0.00 — running locally!")
+    print("─" * 52)
 
     while True:
         try:
             user_input = get_multiline_input("\nYou: ").strip()
         except (EOFError, KeyboardInterrupt):
-            print("\n\nExiting PyTutor. Goodbye!")
+            print("\n\nGoodbye! Keep coding! 🐍")
+            print(session.summary())
             break
 
         if not user_input:
             continue 
 
-        if user_input.lower() == "help":
+        low = user_input.lower()
+
+        if low in ("quit", "exit"):
+            print("\nGoodbye! Keep coding! 🐍")
+            print(session.summary())
+            break
+
+        if low == "help":
             print(HELP_TEXT)
             continue
 
-        if user_input.lower() == "stats":
+        if low == "stats":
             print(f"\n{session.summary()}")
             continue
 
-        if user_input.lower() == "clear":
+        if low == "clear":
             session.clear()
-            print("\nConversation history cleared.")
+            print("✅ Conversation cleared.")
             continue
 
-        if user_input.lower().startswith("mode "):
+        if low == "models":
+            available = list_models()
+            if available:
+                print("\nAvailable models:")
+                for m in available:
+                    marker = " ← current" if m == current_model else ""
+                    print(f"  • {m}{marker}")
+            else:
+                print("No models found. Run: ollama pull llama3.2")
+            continue
+
+        if low.startswith("model "):
+            new_model = user_input.split(None, 1)[1].strip()
+            current_model = new_model
+            print(f"✅ Switched to model: {current_model}")
+            continue
+
+        if low.startswith("mode "):
             new_mode = user_input.split(None, 1)[1].strip()
             valid = ("auto", "explain", "example", "debug", "exercise", "feedback")
             if new_mode in valid:
                 current_mode = new_mode
-                print(f"Mode switched to: {current_mode}")
+                print(f"✅ Mode switched to: {current_mode}")
             else:
-                print(f"Unkown mode '{new_mode}'. Valid modes: {', '.join(valid)}")
-                continue 
+                print(f"❌ Unknown mode. Valid: {', '.join(valid)}")
+            continue
 
         effective_mode: TutoringMode = (
             detect_mode(user_input) if current_mode == "auto"
             else current_mode
         )
         system = build_system_prompt(effective_mode)
-        session.add_user_message(user_input)
+        
+        messages = [{"role": "system", "content": system}]
+        messages += session.get_history()
+        messages.append({"role": "user", "content": user_input})
 
-        print(f"Pytutor [{effective_mode}]:", flush=True)
-        print("-" * 52)
+        in_tokens = estimate_tokens(system + user_input)
+
+        print(f"\n🐍 PyTutor [{effective_mode}] ({current_model}):")
+        print("─" * 52)
 
         try:
-            response = client.messages.create(
-                model = Model, 
-                max_tokens = Max_tokens,
-                system=system,
-                messages =session.get_api_messages()
+            full_reply = ""
+            stream = ollama.chat(
+                model=current_model,
+                messages=messages,
+                stream=True,
             )
-        except anthropic.ApiError as e:
-            print(f"API Error: {e}")
+            for chunk in stream:
+                delta = (
+                    chunk.get("message", {}).get("content", "")
+                    if isinstance(chunk, dict)
+                    else getattr(getattr(chunk, "message", None), "content", "")
+                )
+                if delta:
+                    print(delta, end="", flush=True)
+                    full_reply += delta
+
+            print()  # newline after streamed response
+
+        except ollama.ResponseError as e:
+            if "model" in str(e).lower():
+                print(f"\n❌ Model '{current_model}' not found.")
+                print(f"   Run: ollama pull {current_model}")
+            else:
+                print(f"\n❌ Error: {e}")
+            continue
+        except Exception as e:
+            print(f"\n❌ Unexpected error: {e}")
             continue
 
-        reply = response.content[0].text
-        in_t = response.usage.input_tokens
-        out_t = response.usage.output_tokens
+        out_tokens = estimate_tokens(full_reply)
+        print("─" * 52)
+        print(f"🔢 ~{in_tokens} input + ~{out_tokens} output = ~{in_tokens + out_tokens} tokens  |  cost: $0.00")
 
-        print(reply)
-        print("-" * 52)
+        session.add_user_message(user_input)
+        session.add_assistant_message(full_reply)
+        session.record_usage(in_tokens, out_tokens)
 
-        session.add_assistant_message(reply)
-        session.record_usage(in_t, out_t)
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="PyTutor AI - Interactive Python Tutor CLI")
-    parser.add_argument("--api-key", default= os.environ.get("ANTHROPIC_API_KEY", ""),
-                        help= "Anthropic API key (can also be set via ANTHROPIC_API_KEY environment variable)") 
-    parser.add_argument("--mode", default="auto",
-                        choices=["auto", "explain", "example", "debug", "exercise", "feedback"],
-                        help="Starting tutoring mode (default: auto)")
+    parser = argparse.ArgumentParser(
+        description="PyTutor AI — Python tutoring powered by Ollama (free & local)"
+    )
+    parser.add_argument(
+        "--model", default= Model,
+        help=f"Ollama model to use (default: {Model}). Run 'ollama list' to see available models."
+    )
+    parser.add_argument(
+        "--mode", default="auto",
+        choices=["auto", "explain", "example", "debug", "exercise", "feedback"],
+        help="Starting tutoring mode (default: auto)"
+    )
     args = parser.parse_args()
+    chat(model=args.model, default_mode=args.mode)
 
 
-    if not args.api_key:
-        print("Error: No API key found. Set ANTHROPIC_API_KEY or pass --api-key.")
-        sys.exit(1)
-
-    chat(api_key=args.api_key, default_mode=args.mode)
-
-if __name__ == "__main__":    main()
+if __name__ == "__main__":
+    main()
